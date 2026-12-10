@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import webbrowser
 import urllib.parse
@@ -6,6 +7,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
 from PyQt6.QtGui import QAction, QActionGroup, QIcon
 from livechat_desktop.config import config_manager
+from livechat_desktop.version import __version__
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -71,8 +73,9 @@ QMenu::right-arrow {
 """
 
 class TrayManager:
-    def __init__(self, style, socket_manager, overlay):
+    def __init__(self, style, socket_manager, overlay, update_manager):
         self.tray_icon = QSystemTrayIcon()
+        self.tray_icon.setToolTip(f"LiveChat Desktop {__version__}")
         
         # Load custom icon if available
         icon_path = os.path.join(os.path.dirname(__file__), 'assets', 'icons', 'romain_guillon.jpg')
@@ -88,6 +91,13 @@ class TrayManager:
         
         self.socket_manager = socket_manager
         self.overlay = overlay
+        self.update_manager = update_manager
+        self.action_update = None
+        update_manager.state_changed.connect(self.refresh_update_action)
+        update_manager.update_ready.connect(self.on_update_ready)
+        # Clic sur la notification « mise à jour prête » : on l'installe
+        self.tray_icon.messageClicked.connect(self.on_message_clicked)
+        self._last_notification = None
         
         # Branchement / débranchement d'un écran : on met la liste à jour
         app = QApplication.instance()
@@ -115,6 +125,10 @@ class TrayManager:
     def update_menu(self, guilds):
         self.menu.clear()
         
+        # Version en cours d'exécution : la première chose à vérifier quand quelque chose ne marche pas
+        self._add_header(f"LiveChat Desktop {self.version_label()}")
+        self.menu.addSeparator()
+        
         # User status
         status_text = f"Connecté: {config_manager.user_id}" if config_manager.user_id else "Non connecté"
         self._add_header(status_text)
@@ -141,7 +155,6 @@ class TrayManager:
                 guild_id = guild.get('id')
                 
                 raw_name = guild.get('name', 'Serveur inconnu')
-                import re
                 clean_name = re.sub(r'[^\x00-\x7F\xC0-\xFF]', '', raw_name).strip() or raw_name
                 action = QAction(clean_name, self.menu)
                 action.setCheckable(True)
@@ -156,11 +169,12 @@ class TrayManager:
         
         self.menu.addSeparator()
         
-        self.action_update = QAction(getattr(self, "update_action_text", "Vérifier les mises à jour"), self.menu)
-        self.action_update.triggered.connect(self.check_updates)
+        self.action_update = QAction(self.menu)
+        self.action_update.triggered.connect(self.update_manager.trigger)
         self.menu.addAction(self.action_update)
+        self.refresh_update_action()
         
-        quit_action = QAction("Quitter LiveChat Python", self.menu)
+        quit_action = QAction("Quitter LiveChat", self.menu)
         quit_action.triggered.connect(QApplication.instance().quit)
         self.menu.addAction(quit_action)
 
@@ -203,63 +217,34 @@ class TrayManager:
         self.overlay.apply_screen()
         self.update_menu(self.socket_manager.client_guilds)
 
-    def check_updates(self):
-        from livechat_desktop.updater import UpdaterThread, prompt_linux_update, restart_app
-        from PyQt6.QtWidgets import QMessageBox
-        
-        self.update_action_text = "Vérification..."
-        if hasattr(self, "action_update"):
-            self.action_update.setText(self.update_action_text)
-            self.action_update.setEnabled(False)
-            self.action_update.setIcon(QApplication.style().standardIcon(QApplication.style().StandardPixmap.SP_BrowserReload))
-            
-        self._manual_updater = UpdaterThread(manual=True)
-        
-        def reset_action(text, icon_pixmap=None, checkable=False):
-            self.update_action_text = text
-            if hasattr(self, "action_update"):
-                self.action_update.setText(self.update_action_text)
-                self.action_update.setEnabled(True)
-                self.action_update.setCheckable(checkable)
-                self.action_update.setChecked(checkable)
-                if icon_pixmap:
-                    self.action_update.setIcon(QApplication.style().standardIcon(icon_pixmap))
-                else:
-                    self.action_update.setIcon(QIcon())
-        
-        def on_progress(percent):
-            if hasattr(self, "action_update"):
-                self.update_action_text = f"Téléchargement... {percent} %"
-                self.action_update.setText(self.update_action_text)
-        
-        def on_update_ready(path):
-            reset_action("Mise à jour prête !")
-            if sys.platform != "win32":
-                prompt_linux_update(path)
-            else:
-                msg = QMessageBox()
-                msg.setIcon(QMessageBox.Icon.Information)
-                msg.setWindowTitle("Mise à jour prête")
-                msg.setText("La mise à jour a été téléchargée.\nVoulez-vous redémarrer l'application pour l'appliquer maintenant ?")
-                msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-                if msg.exec() == QMessageBox.StandardButton.Yes:
-                    # Le nouveau processus remplace l'exe au démarrage (apply_windows_update)
-                    restart_app()
-                    QApplication.instance().quit()
-                
-        def on_no_update(msg):
-            # Utilise la coche de validation native du menu (checkable=True) sans icône externe
-            reset_action("À jour", checkable=True)
-            
-        def on_error(msg):
-            # Affiche juste l'erreur dans le menu, sans popup bloquante
-            reset_action("Erreur", QApplication.style().StandardPixmap.SP_MessageBoxWarning)
-            
-        self._manual_updater.progress_signal.connect(on_progress)
-        self._manual_updater.update_ready_signal.connect(on_update_ready)
-        self._manual_updater.no_update_signal.connect(on_no_update)
-        self._manual_updater.error_signal.connect(on_error)
-        self._manual_updater.start()
+    @staticmethod
+    def version_label():
+        # 1.0.8.post1.dev3 = 3 commits après la 1.0.8 : version de développement, pas une release
+        return f"v{__version__}" if ".dev" not in __version__ and "+" not in __version__ else f"v{__version__} (dev)"
+
+    def refresh_update_action(self):
+        if self.action_update is None:
+            return
+        manager = self.update_manager
+        self.action_update.setText(manager.menu_text())
+        self.action_update.setEnabled(manager.menu_enabled())
+        # Coche native du menu quand tout est à jour, sans icône externe
+        self.action_update.setCheckable(manager.status == "up_to_date")
+        self.action_update.setChecked(manager.status == "up_to_date")
+
+    def notify(self, title, text):
+        self._last_notification = title
+        self.tray_icon.showMessage(title, text, QSystemTrayIcon.MessageIcon.Information, 10_000)
+
+    def on_update_ready(self, version):
+        text = f"LiveChat {version} est prête. Clique ici (ou sur « Installer la version {version} » dans le menu)."
+        if self.update_manager.kind != "deb":  # le .deb demande le mot de passe : jamais installé sans clic
+            text += " Sinon, elle s'installera au prochain lancement."
+        self.notify("Mise à jour disponible", text)
+
+    def on_message_clicked(self):
+        if self._last_notification == "Mise à jour disponible":
+            self.update_manager.install()
 
     def login_discord(self):
         redirect_uri = urllib.parse.quote("http://iceboxer.hd.free.fr:8080/callback")

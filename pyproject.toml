@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=61.0"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
 
 [project]
 name = "livechat-desktop"
@@ -14,21 +14,38 @@ authors = [
 ]
 dependencies = [
     "PyQt6>=6.11.0",
+    "PyQt6-WebEngine>=6.11.0",
     "python-socketio[client]>=5.11.0",
     "websocket-client>=1.8.0",
     "requests>=2.32.0",
     "yt-dlp>=2024.0.0",
-    "PyQt6-WebEngine>=6.11.0"
+    "packaging>=23.0",
 ]
 
 [project.gui-scripts]
 livechat-desktop = "livechat_desktop.__main__:main"
 
-[tool.setuptools]
-packages = ["livechat_desktop", "livechat_desktop.providers", "livechat_desktop.assets.icons", "livechat_desktop.providers.scripts"]
+# La version = le dernier tag git (v1.0.8 -> 1.0.8) : plus de commit « bump version ».
+# Entre deux tags : 1.0.8.post1.devN (N = nombre de commits depuis le tag).
+[tool.hatch.version]
+source = "vcs"
 
-[tool.setuptools.dynamic]
-version = {attr = "livechat_desktop.updater.CURRENT_VERSION"}
+[tool.hatch.version.raw-options]
+version_scheme = "no-guess-dev"
+local_scheme = "no-local-version"
+# Seuls les tags de version comptent (le dépôt a aussi des tags vBox, vLien...)
+git_describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "v[0-9]*"]
 
-[tool.setuptools.package-data]
-livechat_desktop = ["assets/icons/*", "providers/scripts/*"]
+# Écrit livechat_desktop/_version.py au build (wheel, PyInstaller) : l'appli affiche sa version
+[tool.hatch.build.hooks.vcs]
+version-file = "livechat_desktop/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["livechat_desktop"]
+
+[tool.hatch.build.targets.sdist]
+include = ["livechat_desktop", "tests/unit", "README.md"]
+
+[tool.pytest.ini_options]
+# tests/ contient aussi d'anciens scripts d'essai lancés à la main (réseau, fenêtres) : on ne les collecte pas
+testpaths = ["tests/unit"]

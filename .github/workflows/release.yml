@@ -1,167 +1,177 @@
 name: Release Build & Publish
 
+# Tag vX.Y.Z = release : la version de l'appli EST le tag (hatch-vcs), plus de commit « bump version ».
+#   git tag v1.0.8 && git push origin v1.0.8
+# Lancement manuel (onglet Actions > Run workflow) = essai : tout est construit et vérifié,
+# les fichiers sont téléchargeables en bas de la page du run (« Artifacts »), rien n'est publié.
 on:
   push:
     tags:
       - 'v[0-9]*'
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
-  build-pypi-and-linux:
-    name: Build Linux Executable & PyPI Package
-    runs-on: ubuntu-latest
+  test:
+    name: Tests
+    uses: ./.github/workflows/test.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux
+            os: ubuntu-22.04  # glibc plus ancienne : le binaire tourne aussi sur les distributions moins récentes
+          - target: windows
+            os: windows-latest
+          - target: macos-arm64  # Mac Apple Silicon (M1, M2...)
+            os: macos-14
+          - target: macos-x86_64  # Mac Intel
+            os: macos-15-intel
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # hatch-vcs lit la version dans le tag
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
+          cache: pip
 
-      - name: Check version matches tag
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Bibliothèques système de Qt (Linux)
+        if: runner.os == 'Linux'
         run: |
-          # Si le tag et CURRENT_VERSION diffèrent, l'appli se croit toujours en retard et se met à jour en boucle
-          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
-          CODE_VERSION=$(sed -n 's/^CURRENT_VERSION = "\(.*\)"/\1/p' livechat_desktop/updater.py)
-          if [ "$TAG_VERSION" != "$CODE_VERSION" ]; then
-            echo "::error::Le tag v$TAG_VERSION ne correspond pas à CURRENT_VERSION=$CODE_VERSION dans updater.py"
-            exit 1
-          fi
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libnss3 libxcomposite1 \
+            libxdamage1 libxrandr2 libxtst6 libxi6 libasound2 libfontconfig1 libdbus-1-3 libxshmfence1 libgbm1 \
+            libxkbfile1 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 \
+            libxcb-randr0 libxcb-render-util0 libxcb-image0 \
+            libva2 libva-drm2 libva-x11-2 libvdpau1
+          # libva/vdpau : requises par le FFmpeg de Qt (lecteur vidéo). Présentes ici, PyInstaller les
+          # embarque dans l'exécutable, sinon l'appli plante au démarrage chez qui ne les a pas
+
+      - name: Bibliothèques système manquantes (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # Liste ce que les bibliothèques de Qt réclament et que ni le runner ni PyQt6 ne fournissent
+          find "$(python -c 'import PyQt6, os; print(os.path.dirname(PyQt6.__file__))')" -name '*.so*' \
+            -exec ldd {} \; 2>/dev/null | grep 'not found' | sort -u || true
 
       - name: Install dependencies
+        shell: bash
         run: |
-          sudo apt-get update && sudo apt-get install -y python3-pyqt6
-          python -m pip install --upgrade pip setuptools wheel build pyinstaller pillow
+          python -m pip install --upgrade pip hatch pyinstaller pillow
+          # Écrit livechat_desktop/_version.py (la version affichée dans le menu) et construit le paquet Python
+          hatch build
           python -m pip install .
+          echo "VERSION=$(hatch version)" >> "$GITHUB_ENV"
 
-      - name: Generate icon.ico
+      - name: Build executable
+        run: python -m PyInstaller --noconfirm packaging/livechat-desktop.spec
+
+      # Vérifie que l'allègement n'a rien cassé : moteur web, vidéo, images, HTTPS, fichiers embarqués
+      - name: Self-test (Linux)
+        if: runner.os == 'Linux'
+        env:
+          QTWEBENGINE_DISABLE_SANDBOX: '1'
         run: |
-          python -c "from PIL import Image; img = Image.open('livechat_desktop/assets/icons/wilson_maillard.png'); img.save('icon.ico')"
+          ./dist/livechat-desktop-linux --self-test
+          ./dist/livechat-desktop/livechat-desktop --self-test
 
-      - name: Build Python Package (sdist & wheel)
+      - name: Self-test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          python -m build
+          # Exe sans console : le résultat est écrit dans un fichier
+          $env:LIVECHAT_SELF_TEST_LOG = "$PWD\self-test.log"
+          $p = Start-Process -FilePath dist\livechat-desktop-windows.exe -ArgumentList '--self-test' -Wait -PassThru
+          Get-Content self-test.log
+          exit $p.ExitCode
 
-      - name: Build Linux Executable
+      - name: Self-test (macOS)
+        if: runner.os == 'macOS'
+        run: '"dist/LiveChat Desktop.app/Contents/MacOS/livechat-desktop" --self-test'
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
         run: |
-          python -m PyInstaller --distpath bin \
-            --noconfirm \
-            --onefile \
-            --windowed \
-            --icon icon.ico \
-            --name "livechat-desktop-linux" \
-            --add-data "livechat_desktop/assets:livechat_desktop/assets" \
-            --add-data "livechat_desktop/providers/scripts:livechat_desktop/providers/scripts" \
-            livechat_desktop/__main__.py
+          packaging/build_deb.sh "$VERSION"
+          mkdir -p release
+          mv dist/livechat-desktop-linux dist/*.deb dist/*.whl dist/*.tar.gz release/
 
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: mkdir -p release && mv dist/livechat-desktop-windows.exe release/
 
-      - name: Build Debian (.deb) Package
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
         run: |
-          mkdir -p package/DEBIAN
-          mkdir -p package/usr/bin
-          mkdir -p package/usr/share/applications
-          mkdir -p package/usr/share/pixmaps
-          
-          # Copier le binaire
-          cp bin/livechat-desktop-linux package/usr/bin/livechat-desktop
-          chmod +x package/usr/bin/livechat-desktop
-          
-          # Copier l'icône
-          cp livechat_desktop/assets/icons/wilson_maillard.png package/usr/share/pixmaps/livechat-desktop.png
-          
-          # Créer le fichier .desktop
-          cat << 'DESKTOP' > package/usr/share/applications/livechat-desktop.desktop
-          [Desktop Entry]
-          Name=LiveChat Desktop
-          Comment=A desktop overlay for LiveChat
-          Exec=/usr/bin/livechat-desktop
-          Icon=livechat-desktop.png
-          Terminal=false
-          Type=Application
-          Categories=Utility;
-          DESKTOP
-          
-          # Extraire la version du tag GitHub ou utiliser 1.0.0 par défaut
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          if [[ "$VERSION" == refs/* ]]; then VERSION="1.0.0"; fi
-          
-          # Créer le fichier control
-          cat << CONTROL > package/DEBIAN/control
-          Package: livechat-desktop
-          Version: ${VERSION}
-          Architecture: amd64
-          Maintainer: Romain Guillon
-          Description: A desktop overlay for LiveChat built with PyQt6
-          CONTROL
-          
-          # Construire le .deb
-          dpkg-deb --build package livechat-desktop_${VERSION}_amd64.deb
-          mkdir -p bin
-          mv livechat-desktop_${VERSION}_amd64.deb bin/
-      - name: Upload Artifacts to GitHub Release
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release'
+          # .dmg avec un raccourci vers Applications : il suffit de glisser l'app dessus
+          mkdir -p dmg release
+          cp -R "dist/LiveChat Desktop.app" dmg/
+          ln -s /Applications dmg/Applications
+          # ULMO = compression LZMA : environ 30 % plus petit que UDZO (zlib)
+          hdiutil create -volname "LiveChat Desktop" -srcfolder dmg -ov -format ULMO \
+            "release/livechat-desktop-${{ matrix.target }}.dmg"
+
+      - name: Taille des fichiers
+        shell: bash
+        run: |
+          echo "### ${{ matrix.target }} – version $VERSION" >> "$GITHUB_STEP_SUMMARY"
+          ls -l release | awk 'NR>1 {printf "- %s : %.1f Mo\n", $NF, $5/1048576}' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: livechat-${{ matrix.target }}
+          path: release/*
+          if-no-files-found: error
+
+  # Publié seulement si TOUS les exécutables sont construits et vérifiés
+  release:
+    name: GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
         with:
           overwrite_files: true
-          files: |
-            bin/livechat-desktop-linux
-            bin/*.deb
-            dist/*.whl
-            dist/*.tar.gz
+          generate_release_notes: true
+          files: release/*
 
-      - name: Publish package to PyPI (Trusted Publisher)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release'
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publisher)
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # seul ce job parle à PyPI
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: livechat-linux
+          path: release
+
+      - name: Garder uniquement le paquet Python
+        run: mkdir dist && mv release/*.whl release/*.tar.gz dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
-
-  build-windows:
-    name: Build Windows Executable
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip setuptools wheel pyinstaller pillow
-          python -m pip install .
-
-      - name: Generate icon.ico
-        run: |
-          python -c "from PIL import Image; img = Image.open('livechat_desktop/assets/icons/wilson_maillard.png'); img.save('icon.ico')"
-
-      - name: Build Windows Executable (.exe)
-        run: |
-          python -m PyInstaller `
-            --noconfirm `
-            --onefile `
-            --windowed `
-            --icon icon.ico `
-            --name "livechat-desktop-windows" `
-            --add-data "livechat_desktop/assets;livechat_desktop/assets" `
-            --add-data "livechat_desktop/providers/scripts;livechat_desktop/providers/scripts" `
-            livechat_desktop/__main__.py
-
-      - name: Upload Windows Executable to GitHub Release
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release'
-        with:
-          overwrite_files: true
-          files: |
-            dist/livechat-desktop-windows.exe

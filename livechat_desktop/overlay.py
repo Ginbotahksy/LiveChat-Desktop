@@ -1,14 +1,18 @@
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from PyQt6.QtCore import Qt, QTimer, QUrl, QRect, QSize, pyqtSignal
 from PyQt6.QtWidgets import QMainWindow, QLabel, QVBoxLayout, QWidget, QApplication
-from PyQt6.QtGui import QPixmap, QFont, QFontMetrics
+from PyQt6.QtGui import QPixmap, QFont, QFontMetrics, QPainter, QPainterPath
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEngineSettings
 from livechat_desktop.providers import process_link
 from livechat_desktop.config import config_manager
+from livechat_desktop.layout import grid_layout
+from livechat_desktop.macos import make_overlay_window
 
 class Overlay(QMainWindow):
     # (id de la demande, média préparé) : renvoie au thread de l'interface le résultat du thread réseau
@@ -41,17 +45,27 @@ class Overlay(QMainWindow):
     FONT_SCALE_XLONG = 0.012
 
     DEFAULT_ASPECT_RATIO = 16 / 9
+    # Grille de plusieurs images (tweets à 2-4 photos) : espace entre les images et coins arrondis
+    GRID_GAP = 8
+    GRID_RADIUS = 10
 
     def __init__(self):
         super().__init__()
 
-        self.setWindowFlags(
+        flags = (
             Qt.WindowType.FramelessWindowHint |
             Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.Tool |
             Qt.WindowType.WindowTransparentForInput
         )
+        # Tool : pas d'entrée dans la barre des tâches (Windows, Linux). Sur macOS, une fenêtre Tool est
+        # masquée tant que l'app n'est pas au premier plan, ce qui n'arrive jamais pour une app de barre
+        # des menus : l'overlay ne s'afficherait jamais. L'app n'a de toute façon pas d'icône dans le Dock.
+        if sys.platform != "darwin":
+            flags |= Qt.WindowType.Tool
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # macOS : afficher l'overlay sur tous les bureaux et par-dessus les apps en plein écran
+        make_overlay_window(self)
 
         self.apply_screen()
 
@@ -202,6 +216,24 @@ class Overlay(QMainWindow):
             return None
         return "\n".join(" ".join(line.split()) for line in text.splitlines()).strip() or None
 
+    def _compose_grid(self, pixmaps):
+        """Assemble plusieurs images en une seule, rangées en lignes dans la zone média (voir layout.py)."""
+        width, height, rects = grid_layout(
+            [(p.width(), p.height()) for p in pixmaps],
+            self.media_box.width(), self.media_box.height(), self.GRID_GAP,
+        )
+        grid = QPixmap(max(1, width), max(1, height))
+        grid.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(grid)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        for pixmap, (x, y, w, h) in zip(pixmaps, rects):
+            clip = QPainterPath()
+            clip.addRoundedRect(x, y, w, h, self.GRID_RADIUS, self.GRID_RADIUS)
+            painter.setClipPath(clip)
+            painter.drawPixmap(QRect(x, y, w, h), pixmap.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        painter.end()
+        return grid
+
     def on_video_size_changed(self, size=None):
         if size is None or not size.isValid():
             size = self.video_widget.videoSink().videoSize()
@@ -295,7 +327,10 @@ class Overlay(QMainWindow):
 
         image_data = None
         if not lien and url and media_type == 'image':
-            image_data = self._download_image(url)
+            images = provider_result.get("images") or [url]
+            # Toutes les photos du tweet en même temps : aussi rapide qu'une seule
+            with ThreadPoolExecutor(max_workers=len(images)) as pool:
+                image_data = [d for d in pool.map(self._download_image, images) if d]
 
         self.media_ready_signal.emit(request_id, {
             "data": data,
@@ -390,11 +425,18 @@ class Overlay(QMainWindow):
 
         elif url:
             if media_type == 'image':
-                # Le QPixmap doit être créé ici, dans le thread de l'interface
-                pixmap = QPixmap()
-                if prepared["image_data"]:
-                    pixmap.loadFromData(prepared["image_data"])
-                if not pixmap.isNull():
+                # Les QPixmap doivent être créés ici, dans le thread de l'interface
+                pixmaps = []
+                for raw in prepared["image_data"] or []:
+                    pixmap = QPixmap()
+                    pixmap.loadFromData(raw)
+                    if not pixmap.isNull():
+                        pixmaps.append(pixmap)
+                if len(pixmaps) > 1:
+                    self.image_label.setPixmap(self._compose_grid(pixmaps))
+                    self.image_label.show()
+                elif pixmaps:
+                    pixmap = pixmaps[0]
                     target = self._fit_in_media_box(pixmap.width(), pixmap.height())
                     self.image_label.setPixmap(pixmap.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
                     self.image_label.show()
@@ -408,3 +450,4 @@ class Overlay(QMainWindow):
                 self.timer.start(duration)
 
         self.show()
+        make_overlay_window(self)

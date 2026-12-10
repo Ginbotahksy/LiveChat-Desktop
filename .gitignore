@@ -3,6 +3,7 @@ __pycache__/
 build/
 dist/
 *.egg-info/
-*.spec
 icon.ico
 test_venv/
+# Écrit par hatch-vcs au build, ne pas versionner
+livechat_desktop/_version.py
