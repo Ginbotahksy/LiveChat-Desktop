@@ -84,8 +84,21 @@ jobs:
         env:
           QTWEBENGINE_DISABLE_SANDBOX: '1'
         run: |
-          ./dist/livechat-desktop-linux --self-test
-          ./dist/livechat-desktop/livechat-desktop --self-test
+          for app in ./dist/livechat-desktop-linux ./dist/livechat-desktop/livechat-desktop; do
+            if ! "$app" --self-test; then
+              # Relance avec le détail du chargement des plugins Qt pour comprendre l'échec
+              QT_DEBUG_PLUGINS=1 "$app" --self-test 2>&1 | grep -iE "multimedia|ffmpeg|cannot|error|library" || true
+              exit 1
+            fi
+          done
+
+      - name: Garder le build Linux en cas d'échec
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-linux-onedir
+          path: dist/livechat-desktop
+          retention-days: 3
 
       - name: Self-test (Windows)
         if: runner.os == 'Windows'
