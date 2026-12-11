@@ -102,8 +102,9 @@ print(f"[livechat] version {VERSION} : {len(dropped)} fichiers Qt inutiles retir
 
 pyz = PYZ(a.pure)
 
-# Les bibliothèques Linux de PyQt6 contiennent encore leurs symboles de debug
-STRIP = IS_LINUX
+# Pas de strip : celui d'Ubuntu 22.04 (binutils 2.38) abîme les bibliothèques FFmpeg de Qt
+# (« ELF load command address/offset not page-aligned ») et la vidéo ne marche plus
+STRIP = False
 
 if IS_WINDOWS or IS_LINUX:
     # Un seul fichier : c'est ce qui se télécharge et se remplace lors des mises à jour
