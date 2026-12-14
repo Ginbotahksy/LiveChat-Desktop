@@ -4,6 +4,7 @@ Le navigateur ouvre livechat-desktop://auth?id=... : le système lance une deuxi
 ce lien. Elle doit le passer à la copie déjà ouverte, qui enregistre l'identifiant Discord.
 
 Lancé à part (il démarre l'appli, il faut un écran) : python -m pytest tests/e2e -v
+Avec LIVECHAT_E2E_APP=chemin/vers/l'exécutable, il teste l'appli construite au lieu des sources.
 """
 import json
 import os
@@ -15,6 +16,7 @@ import pytest
 
 STARTUP_TIMEOUT_S = 60
 HANDOFF_TIMEOUT_S = 30
+APP = [os.environ["LIVECHAT_E2E_APP"]] if os.environ.get("LIVECHAT_E2E_APP") else [sys.executable, "-m", "livechat_desktop"]
 
 
 def read_user_id(home):
@@ -56,13 +58,17 @@ def running_app(app_env):
     home, env = app_env
     assert not instance_running(), "une autre LiveChat tourne déjà sur cette machine"
     log = open(os.path.join(home, "app.log"), "w")
-    app = subprocess.Popen([sys.executable, "-m", "livechat_desktop"], env=env, stdout=log, stderr=subprocess.STDOUT)
+    app = subprocess.Popen(APP, env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
         assert wait_for(instance_running, STARTUP_TIMEOUT_S), "la première copie n'a pas démarré"
         yield home, env
     finally:
+        if sys.platform == "win32":
+            # L'exe PyInstaller (un seul fichier) lance l'appli dans un processus enfant : on ferme tout l'arbre
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(app.pid)], capture_output=True)
         app.kill()
         app.wait()
+        assert wait_for(lambda: not instance_running(), 15), "l'appli ne s'est pas fermée"
         log.close()
         with open(os.path.join(home, "app.log"), encoding="utf-8", errors="replace") as f:
             print(f.read())
@@ -70,7 +76,7 @@ def running_app(app_env):
 
 def test_link_reaches_running_app(running_app):
     home, env = running_app
-    second = subprocess.run([sys.executable, "-m", "livechat_desktop", "livechat-desktop://auth?id=123456789/"],
+    second = subprocess.run(APP + ["livechat-desktop://auth?id=123456789/"],
                             env=env, timeout=STARTUP_TIMEOUT_S, capture_output=True, text=True)
     print(second.stdout, second.stderr)
     assert second.returncode == 0

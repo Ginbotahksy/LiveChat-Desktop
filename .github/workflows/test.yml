@@ -44,3 +44,31 @@ jobs:
       - name: Retour de connexion Discord (Windows)
         if: runner.os == 'Windows'
         run: python -m pytest tests/e2e -v -s
+
+  # La même vérification avec le vrai .exe (PyInstaller, un seul fichier) : c'est lui qu'ont les joueurs
+  login-windows-exe:
+    name: Connexion Discord avec l'exe Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Construire l'exe
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip hatch pyinstaller pillow pytest
+          hatch build
+          python -m pip install .
+          python -m PyInstaller --noconfirm packaging/livechat-desktop.spec
+
+      - name: Retour de connexion Discord avec l'exe
+        shell: bash
+        env:
+          LIVECHAT_E2E_APP: ${{ github.workspace }}\dist\livechat-desktop-windows.exe
+        run: python -m pytest tests/e2e -v -s
