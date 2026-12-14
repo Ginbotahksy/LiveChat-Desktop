@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/**']
   pull_request:
   workflow_call:
 
@@ -39,3 +39,8 @@ jobs:
 
       - name: Tests unitaires
         run: python -m pytest -v
+
+      # Retour de la connexion Discord avec la vraie appli : le navigateur relance LiveChat avec le lien
+      - name: Retour de connexion Discord (Windows)
+        if: runner.os == 'Windows'
+        run: python -m pytest tests/e2e -v -s
